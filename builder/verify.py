@@ -30,6 +30,7 @@ SUPPORTED_APIS = {"tessoa:plugin@0.2.0"}
 MIN_COMMUNITY_HOST = "0.33.0"  # 客户端从这一版起认社区清单
 MAX_SOURCE_BYTES = 50 * 1024 * 1024
 MAX_PACKAGE_BYTES = 10 * 1024 * 1024
+MAX_ENTRY_SHOWN = 1536 * 1024  # 审核页显示的入口文件上限
 ID_RE = re.compile(r"^io\.github\.(?P<owner>[a-z0-9-]{1,39})\.(?P<name>[a-z0-9][a-z0-9_-]{0,63})$")
 VERSION_RE = re.compile(r"^\d{1,9}\.\d{1,9}\.\d{1,9}(-[A-Za-z0-9.]+)?$")
 LICENSE_FILES = ("LICENSE", "LICENSE.md", "LICENSE.txt", "LICENCE", "LICENCE.md", "COPYING", "COPYING.md")
@@ -222,7 +223,16 @@ def post(repo, commit):
     sha = hashlib.sha256(data).hexdigest()
     if len(data) != size:
         raise Reject("internal", "插件包在核对过程中变了")
+    # JS 插件把包里的入口文件另交一份（result 那个 artifact 里），审核页直接显示，看构建有没有塞进源码里没有的东西
+    entry_shown = False
+    if info["kind"] == "js":
+        data_entry = z.read(info["entry"])
+        if len(data_entry) <= MAX_ENTRY_SHOWN:
+            with open(os.path.join(OUT, "entry.js"), "wb") as fh:
+                fh.write(data_entry)
+            entry_shown = True
     info.pop("ok", None)
+    info["entry_shown"] = entry_shown
     return {
         **info,
         "package": {"file": filename, "sha256": sha, "size": size, "files": sorted(names)},
