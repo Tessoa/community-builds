@@ -74,7 +74,9 @@ if [ -z "$image" ]; then
   image="tessoa-community-builder:local"
   build_args=()
   [ -n "${BUILD_PROXY:-}" ] && build_args=(--network host --build-arg "http_proxy=$BUILD_PROXY" --build-arg "https_proxy=$BUILD_PROXY")
-  docker build -q "${build_args[@]}" -t "$image" "$here" >/dev/null
+  # 输出落文件，失败时打印末尾（-q 会把出错原因一起吞掉）
+  docker build --progress=plain "${build_args[@]}" -t "$image" "$here" >"$tmp/image.log" 2>&1 \
+    || { echo "构建镜像失败：" >&2; tail -40 "$tmp/image.log" >&2; exit 1; }
 fi
 
 check() { # pre|post：不联网、源码只读。pre 写 $tmp/meta；post 读 meta 与构建产物（只读），写 $out
