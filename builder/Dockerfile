@@ -17,7 +17,9 @@ RUN set -eu; \
     chmod +x /tmp/rustup-init; \
     CARGO_HOME=/usr/local/cargo /tmp/rustup-init -y --no-modify-path --profile minimal \
       --default-toolchain stable --target wasm32-wasip2; \
-    rm /tmp/rustup-init; \
+    rm /tmp/rustup-init
+
+RUN set -eu; \
     curl -fsSL -o /tmp/cli.zip "https://download.tessoa.com/plugins/tessoa-plugin-${CLI_VERSION}-x86_64-unknown-linux-gnu.zip"; \
     echo "${CLI_SHA256}  /tmp/cli.zip" | sha256sum -c -; \
     python3 -c "import zipfile; zipfile.ZipFile('/tmp/cli.zip').extract('tessoa-plugin', '/usr/local/bin')"; \
