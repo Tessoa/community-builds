@@ -1,0 +1,63 @@
+# 社区插件构建（放进专门的打包仓库的 .github/workflows/，见 builder/README.md「上线」）。
+# 由社区服务经 workflow_dispatch 触发；结论与插件包作为 artifact 交回，社区服务再取。
+#
+# 安全要点：
+# - 整个流程只有 contents: read，不配任何 secret；作者代码只在 run.sh 起的构建容器里跑，
+#   容器里没有 Actions 的令牌（docker run 不继承环境），也写不到结论所在的目录。
+# - 输入一律经环境变量传给 run.sh，由它按白名单校验，不在 run: 里直接展开 ${{ inputs.* }}。
+name: 社区插件构建
+run-name: 构建 ${{ inputs.repo }} @ ${{ inputs.commit }}（${{ inputs.submission }}）
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 作者仓库 OWNER/NAME
+        required: true
+      commit:
+        description: 要构建的提交（40 位）
+        required: true
+      submission:
+        description: 社区投稿编号（只用于命名 artifact）
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ inputs.submission }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 校验投稿编号
+        env:
+          SUBMISSION: ${{ inputs.submission }}
+        run: '[[ "$SUBMISSION" =~ ^[A-Za-z0-9-]{1,64}$ ]] || { echo "投稿编号不合法"; exit 1; }'
+      - name: 构建与检查
+        env:
+          REPO: ${{ inputs.repo }}
+          COMMIT: ${{ inputs.commit }}
+        run: builder/run.sh --repo "$REPO" --commit "$COMMIT" --out out
+      # 结论与包分两个 artifact：社区服务只下载很小的 result-*（result.json + build.log），
+      # 包（package-*）由发布者签名时在本机取，按社区记下的 sha256 核对
+      - name: 交回结论
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ inputs.submission }}
+          path: |
+            out/result.json
+            out/build.log
+          if-no-files-found: error
+          retention-days: 90
+      - name: 交回插件包
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ inputs.submission }}
+          path: out/*.zip
+          if-no-files-found: ignore
+          retention-days: 90
