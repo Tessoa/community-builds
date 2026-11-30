@@ -1,7 +1,7 @@
 #!/bin/bash
 # 社区插件构建的总调度：本机模拟与 GitHub Actions 跑同一个脚本。
 #
-#   builder/run.sh --repo OWNER/NAME --commit SHA --out DIR [--source GIT地址] [--image 镜像]
+#   builder/run.sh --repo OWNER/NAME --commit SHA --out DIR [--base 上一个通过版本的提交] [--source GIT地址] [--image 镜像]
 #
 # 这一层是可信的：取源码、核对提交、起容器、汇总结论。作者的代码只在「构建」那个容器里跑
 # （非 root、根只读、限内存/进程/时长、不挂任何密钥）；前后两道检查（verify.py）另起容器、
@@ -14,11 +14,12 @@
 # 本机走代理：设 BUILD_PROXY=http://127.0.0.1:10808，容器改用宿主网络并带上代理。
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo="" commit="" out="" source="" image=""
+repo="" commit="" out="" source="" image="" base=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo) repo="$2"; shift 2 ;;
     --commit) commit="$2"; shift 2 ;;
+    --base) base="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --source) source="$2"; shift 2 ;;
     --image) image="$2"; shift 2 ;;
@@ -28,6 +29,7 @@ done
 [[ "$repo" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "--repo 应为 OWNER/NAME：$repo" >&2; exit 2; }
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "--commit 应为 40 位小写十六进制：$commit" >&2; exit 2; }
 [ -n "$out" ] || { echo "缺 --out" >&2; exit 2; }
+[ -z "$base" ] || [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "--base 应为 40 位小写十六进制：$base" >&2; exit 2; }
 source="${source:-https://github.com/$repo.git}"
 BUILD_TIMEOUT="${BUILD_TIMEOUT:-900}"
 
@@ -67,6 +69,10 @@ if ! git -C "$tmp/src" -c protocol.file.allow=always fetch -q --depth 1 --no-tag
 fi
 git -C "$tmp/src" -c advice.detachedHead=false checkout -q FETCH_HEAD
 [ "$(git -C "$tmp/src" rev-parse HEAD)" = "$commit" ] || fail fetch_mismatch "取到的提交与要构建的 $commit 不一致"
+# 上一个通过版本的提交（只审改动用）：取不到不算失败，verify 记下原因，社区改为完整审核
+if [ -n "$base" ] && [ "$base" != "$commit" ]; then
+  git -C "$tmp/src" -c protocol.file.allow=always fetch -q --depth 1 --no-tags --no-recurse-submodules "$source" "$base" 2>/dev/null || true
+fi
 chmod -R a+rX "$tmp/src"
 
 # ---- 2. 镜像
@@ -79,12 +85,13 @@ if [ -z "$image" ]; then
     || { echo "构建镜像失败：" >&2; tail -40 "$tmp/image.log" >&2; exit 1; }
 fi
 
-check() { # pre|post：不联网、源码只读。pre 写 $tmp/meta；post 读 meta 与构建产物（只读），写 $out
-  local mounts=(-v "$tmp/src:/src:ro")
+check() { # pre|post：不联网、源码只读。pre 写 $tmp/meta（含 diff.patch）；post 读 meta 与构建产物（只读），写 $out
+  local mounts=(-v "$tmp/src:/src:ro") extra=()
+  [ "$1" = pre ] && [ -n "$base" ] && extra=(--base "$base")
   if [ "$1" = pre ]; then mounts+=(-v "$tmp/meta:/out"); else mounts+=(-v "$tmp/meta:/meta:ro" -v "$tmp/pkg:/pkg:ro" -v "$out:/out"); fi
   docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
     --user "$(id -u):$(id -g)" --memory 512m --pids-limit 64 "${mounts[@]}" "$image" \
-    python3 /builder/verify.py "$1" --repo "$repo" --commit "$commit"
+    python3 /builder/verify.py "$1" --repo "$repo" --commit "$commit" "${extra[@]}"
 }
 
 # ---- 3. 前置检查（清单、id、许可证、不收编好的文件）

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """社区插件构建的机器检查。在构建镜像里跑，不联网，不执行作者的任何代码。
 
-  verify.py pre  --repo OWNER/NAME --commit SHA   读 /src，写 /out/pre.json
+  verify.py pre  --repo OWNER/NAME --commit SHA [--base SHA]   读 /src，写 /out/pre.json（有 --base 时另写 /out/diff.patch）
   verify.py post --repo OWNER/NAME --commit SHA   读 /src、/meta/pre.json、/pkg/package.zip，写 /out/result.json 与 /out/<id>-<版本>.zip
 
 /pkg 是构建容器写过的目录，里面除了 package.zip 什么都不信；/meta 构建容器碰不到。
@@ -10,6 +10,7 @@
 ok=true 的 result.json 是交回社区的构建结论（包的 sha256、大小、清单里的 id / 版本 / 权限）。
 规则改动同步改 builder/README.md 的「机器检查」。
 """
+import argparse
 import hashlib
 import json
 import os
@@ -31,6 +32,11 @@ MIN_COMMUNITY_HOST = "0.33.0"  # 客户端从这一版起认社区清单
 MAX_SOURCE_BYTES = 50 * 1024 * 1024
 MAX_PACKAGE_BYTES = 10 * 1024 * 1024
 MAX_ENTRY_SHOWN = 1536 * 1024  # 审核页显示的入口文件上限
+MAX_PATCH_BYTES = 1536 * 1024  # 交回的源码差异上限，超了截断（社区据此改为完整审核）
+LOCK_FILES = ("package-lock.json", "Cargo.lock", "yarn.lock", "pnpm-lock.yaml")  # 不计入改动比例
+# 模板随仓库带的官方 SDK 套件：不算进「全部源码行数」（否则作者把自己的代码整个重写也过不了一半）；
+# 但 sdk/ 里的改动照样算改动，改了或升级 SDK 会推向完整审核
+VENDORED_PREFIXES = ("sdk/",)
 ID_RE = re.compile(r"^io\.github\.(?P<owner>[a-z0-9-]{1,39})\.(?P<name>[a-z0-9][a-z0-9_-]{0,63})$")
 VERSION_RE = re.compile(r"^\d{1,9}\.\d{1,9}\.\d{1,9}(-[A-Za-z0-9.]+)?$")
 LICENSE_FILES = ("LICENSE", "LICENSE.md", "LICENSE.txt", "LICENCE", "LICENCE.md", "COPYING", "COPYING.md")
@@ -102,7 +108,7 @@ def read_manifest(raw, where):
         raise Reject("manifest_invalid", f"{where} 不是合法的 TOML：{e}")
 
 
-def pre(repo, commit):
+def pre(repo, commit, base=None):
     head = git("rev-parse", "HEAD").decode().strip()
     if head != commit:
         raise Reject("commit_mismatch", f"检出的提交 {head} 不是要构建的 {commit}")
@@ -171,7 +177,9 @@ def pre(repo, commit):
                                 "MPL-2.0、GPL-3.0、LGPL-3.0、AGPL-3.0" + detail)
 
     perms = m.get("permissions") or {}
+    diff = source_diff(base, m) if base and base != commit else None
     return {
+        "diff": diff,
         "id": pid, "name": plugin["name"], "version": version, "api": plugin["api"],
         "kind": kind, "entry": entry_file,
         "min_host_declared": declared, "min_host": min_host,
@@ -179,6 +187,69 @@ def pre(repo, commit):
         "net": perms.get("net", []),
         "licenses": found, "source_bytes": total, "source_files": len(tracked),
     }
+
+
+def is_lock(path):
+    return path.rsplit("/", 1)[-1] in LOCK_FILES
+
+
+def manifest_digest(m):
+    plugin, entry, perms = m.get("plugin") or {}, m.get("entry") or {}, dict(m.get("permissions") or {})
+    net = sorted(perms.pop("net", []) or [])
+    return {"id": plugin.get("id"), "name": plugin.get("name"), "api": plugin.get("api"), "entry_kind": entry.get("kind"),
+            "permissions": {k: sorted(v) if isinstance(v, list) else v for k, v in sorted(perms.items())}, "net": net}
+
+
+def source_diff(base, current_manifest):
+    """与上一个通过版本的提交比：改动统计、plugin.toml 里关键字段的变化、源码差异（写 /out/diff.patch）。"""
+    info = {"base": base}
+    try:
+        git("cat-file", "-e", base + "^{commit}")
+    except subprocess.CalledProcessError:
+        return {**info, "ok": False, "error": "取不到上一个通过版本的提交（可能被改写历史后清掉了）"}
+    numstat = git("diff", "--numstat", "-z", "-M", base, "HEAD").decode("utf-8", "replace")
+    files, ins, dels, counted = 0, 0, 0, 0
+    parts = numstat.split("\0")
+    i = 0
+    while i < len(parts):
+        rec = parts[i]
+        if not rec:
+            i += 1
+            continue
+        a, d, path = rec.split("\t", 2)
+        if path == "":  # 改名：后面跟两个路径
+            path = parts[i + 2] if i + 2 < len(parts) else ""
+            i += 2
+        i += 1
+        files += 1
+        if a == "-":  # 二进制
+            continue
+        ins += int(a); dels += int(d)
+        if not is_lock(path):
+            counted += int(a) + int(d)
+    total = 0
+    for p in git("ls-files", "-z").decode("utf-8", "replace").split("\0"):
+        full = os.path.join(SRC, p)
+        if not p or is_lock(p) or p.startswith(VENDORED_PREFIXES) or not os.path.isfile(full) or os.path.islink(full) or os.path.getsize(full) > 2 * 1024 * 1024:
+            continue
+        with open(full, "rb") as fh:
+            data = fh.read()
+        if b"\0" not in data[:8000]:
+            total += data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
+    patch = git("diff", "--no-color", "--no-ext-diff", "-M", base, "HEAD")
+    truncated = len(patch) > MAX_PATCH_BYTES
+    with open(os.path.join(OUT, "diff.patch"), "wb") as fh:
+        fh.write(patch[:MAX_PATCH_BYTES])
+    changes = []
+    try:
+        before = manifest_digest(tomllib.loads(git("show", base + ":plugin.toml").decode("utf-8")))
+        after = manifest_digest(current_manifest)
+        changes = [{"field": k, "before": before[k], "after": after[k]} for k in after if before.get(k) != after[k]]
+    except (subprocess.CalledProcessError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        changes = [{"field": "plugin.toml", "before": "（读不出）", "after": "（当前）"}]
+    return {**info, "ok": True, "files_changed": files, "insertions": ins, "deletions": dels,
+            "changed_lines": counted, "total_lines": total, "ratio": round(counted / max(total, 1), 4),
+            "patch_bytes": len(patch), "patch_truncated": truncated, "manifest_changes": changes}
 
 
 def safe_member(n):
@@ -231,6 +302,8 @@ def post(repo, commit):
             with open(os.path.join(OUT, "entry.js"), "wb") as fh:
                 fh.write(data_entry)
             entry_shown = True
+    if os.path.isfile(os.path.join(META, "diff.patch")):
+        shutil.copyfile(os.path.join(META, "diff.patch"), os.path.join(OUT, "diff.patch"))
     info.pop("ok", None)
     info["entry_shown"] = entry_shown
     return {
@@ -240,15 +313,18 @@ def post(repo, commit):
 
 
 def main():
-    args = sys.argv[1:]
-    if len(args) != 5 or args[0] not in ("pre", "post") or args[1] != "--repo" or args[3] != "--commit":
-        sys.exit(__doc__)
-    stage, repo, commit = args[0], args[2], args[4]
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("stage", choices=("pre", "post"))
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--commit", required=True)
+    ap.add_argument("--base")
+    a = ap.parse_args()
+    stage, repo, commit = a.stage, a.repo, a.commit
     out = os.path.join(OUT, "pre.json" if stage == "pre" else "result.json")
     base = {"schema": 1, "stage": stage, "repo": repo, "commit": commit,
             "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     try:
-        body = pre(repo, commit) if stage == "pre" else post(repo, commit)
+        body = pre(repo, commit, a.base) if stage == "pre" else post(repo, commit)
         doc = {**base, "ok": True, **body}
     except Reject as r:
         doc = {**base, "ok": False, "code": r.code, "message": r.message, **r.extra}

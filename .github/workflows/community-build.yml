@@ -19,6 +19,10 @@ on:
       submission:
         description: 社区投稿编号（只用于命名 artifact）
         required: true
+      base:
+        description: 上一个通过版本的提交（只审改动用，可空）
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -40,8 +44,9 @@ jobs:
         env:
           REPO: ${{ inputs.repo }}
           COMMIT: ${{ inputs.commit }}
-        run: builder/run.sh --repo "$REPO" --commit "$COMMIT" --out out
-      # 结论与包分两个 artifact：社区服务只下载很小的 result-*（result.json + build.log，JS 插件另有入口文件 entry.js），
+          BASE: ${{ inputs.base }}
+        run: builder/run.sh --repo "$REPO" --commit "$COMMIT" --out out ${BASE:+--base "$BASE"}
+      # 结论与包分两个 artifact：社区服务只下载很小的 result-*（result.json + build.log，JS 插件另有入口文件 entry.js，新版本另有源码差异 diff.patch），
       # 包（package-*）由发布者签名时在本机取，按社区记下的 sha256 核对
       - name: 交回结论
         if: always()
@@ -52,6 +57,7 @@ jobs:
             out/result.json
             out/build.log
             out/entry.js
+            out/diff.patch
           if-no-files-found: error
           retention-days: 90
       - name: 交回插件包
