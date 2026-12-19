@@ -27,7 +27,12 @@ OUT = "/out"
 META = "/meta"
 PKG = "/pkg"
 
-SUPPORTED_APIS = {"tessoa:plugin@0.2.0"}
+API_HOSTS = {
+    "tessoa:plugin@0.2.0": "0.33.0",
+    "tessoa:plugin@0.2.1": "0.33.1",
+    "tessoa:plugin@0.2.2": "0.33.2",
+    "tessoa:plugin@0.2.3": "0.34.0",
+}
 MIN_COMMUNITY_HOST = "0.33.0"  # 客户端从这一版起认社区清单
 MAX_SOURCE_BYTES = 50 * 1024 * 1024
 MAX_PACKAGE_BYTES = 10 * 1024 * 1024
@@ -151,14 +156,13 @@ def pre(repo, commit, base=None):
     version = plugin["version"]
     if not VERSION_RE.match(version):
         raise Reject("version_format", f"版本号「{version}」应为三段数字，如 1.0.0")
-    if plugin["api"] not in SUPPORTED_APIS:
-        raise Reject("api_unsupported", f"api「{plugin['api']}」不在支持范围内（{'、'.join(sorted(SUPPORTED_APIS))}）")
+    if plugin["api"] not in API_HOSTS:
+        raise Reject("api_unsupported", f"api「{plugin['api']}」不在支持范围内（{'、'.join(sorted(API_HOSTS))}）")
     declared = plugin.get("min-host")
     if declared is not None and (not isinstance(declared, str) or not VERSION_RE.match(declared)):
         raise Reject("min_host_format", f"min-host「{declared}」应为三段数字，如 0.33.0")
-    min_host = MIN_COMMUNITY_HOST
-    if declared and version_key(declared) > version_key(MIN_COMMUNITY_HOST):
-        min_host = declared
+    # 审核结论用于社区清单。新接口不能把用户引向缺少相应宿主能力的版本。
+    min_host = max(MIN_COMMUNITY_HOST, API_HOSTS[plugin["api"]], declared or MIN_COMMUNITY_HOST, key=version_key)
 
     kind, entry_file = entry.get("kind"), entry.get("file")
     if kind not in ("js", "wasm") or not isinstance(entry_file, str) or not entry_file:
