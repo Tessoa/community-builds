@@ -5,8 +5,8 @@ FROM node:22-bookworm
 
 ARG CLI_VERSION=0.2.4
 ARG CLI_SHA256=e9253ad8bb76c54309ae5dee73705d191f0ff0492ce6af4859fcf7554e67c7c6
-# 仅下载已发布的 Linux 命令行工具，下载地址可由构建方指定，内容须与正式清单的校验值一致。
-ARG CLI_URL=https://download.tessoa.com/plugins/tessoa-plugin-${CLI_VERSION}-x86_64-unknown-linux-gnu.zip
+# GitHub 托管节点访问正式下载站会收到 403。仅镜像公开发行的原始 ZIP，校验值取自正式清单。
+ARG CLI_URL=https://github.com/Tessoa/community-builds/releases/download/tessoa-plugin-${CLI_VERSION}/tessoa-plugin-${CLI_VERSION}-x86_64-unknown-linux-gnu.zip
 ARG RUSTUP_VERSION=1.29.1
 ARG RUSTUP_SHA256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
 
